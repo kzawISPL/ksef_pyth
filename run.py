@@ -1,470 +1,287 @@
-from typing import Callable
-from ksef import KSEFSDK
-from ksef import KONWDOKUMENT
-from tests import test_mix as T
-from datetime import datetime, timedelta,timezone
-from dotenv import load_dotenv
-import os
-import json
-from pathlib import Path
+"""
+Przyrostowe pobieranie faktur i identyfikatorów zbiorczych z KSeF
+w tych samych oknach czasowych.
+
+Zasady:
+  * jedna strona wyników = jedna transakcja (odpowiedź + faktury + punkt wznowienia),
+  * kolumna permanentStorageHwmDate to PUNKT WZNOWIENIA: wszystko do tej daty jest w bazie,
+  * powtórne pobranie tego samego zakresu nie tworzy duplikatów.
+
+WYMAGANIE: KSEFSDK.search_incoming_invoices musi filtrować po dacie PermanentStorage,
+sortować rosnąco i ustawiać restrictToPermanentStorageHwmDate=true.
+
+Ponowne pobranie od wybranej daty:  python ryun.py --od 2025-12-01
+"""
+import argparse
 import hashlib
+import json
+import logging
+import os
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any, Dict, Optional
+
 import pyodbc
-from typing import Tuple, Dict, Any, Optional
-from zoneinfo import ZoneInfo
+from dotenv import load_dotenv
+
+import IDZty   
+from ksef import KSEFSDK
 
 load_dotenv()
 
-#############################################################################
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("ksef")
 
-conn = pyodbc.connect('DRIVER={ODBC Driver 18 for SQL Server};SERVER=db.intersnack.pl;DATABASE=ross;Trusted_Connection=yes; TrustServerCertificate=yes;timeout=600')
-cursor = conn.cursor()
+CONN_STR = (
+    "DRIVER={ODBC Driver 18 for SQL Server};SERVER=db.intersnack.pl;"
+    "DATABASE=ross;Trusted_Connection=yes;TrustServerCertificate=yes;"
+)
 
-#############################################################################
-
-NIP          = os.getenv('NIP')
-TOKEN_TEST   = os.getenv('TOKEN_TEST')
-TOKEN_DEMO   = os.getenv('TOKEN_DEMO')
-TOKEN_PROD   = os.getenv('TOKEN_PROD')
-
-#############################################################################
-def KS():
-    # K = KSEFSDK.initsdk(KSEFSDK.DEVKSEF, nip=NIP, token=TOKEN_TEST)
-    # K = KSEFSDK.initsdk(KSEFSDK.PREKSEF, nip=NIP, token=TOKEN_DEMO)
-    K = KSEFSDK.initsdk(KSEFSDK.PRODKSEF, nip=NIP, token=TOKEN_PROD)
-    return K
-
-#############################################################################
-def _today():
-    return datetime.now().strftime("%Y-%m-%d")
-
-#############################################################################
-def gen_numer_faktry():
-    nr = "FV"
-    data_f = datetime.now().isoformat()
-    return nr + data_f
-
-#############################################################################
-def test1():
-    # PRZYKLAD 1: Otworz sesję i zamknij sesję
-    K = KS()
-    K.start_session()
-    K.close_session()
-    K.session_terminate()
-
-#############################################################################
-def _send_invoice(path, action: Callable | None = None):
-    print(path)
-    with open(path, "r") as f:
-        invoice = f.read()
-    K = KS()
-    K.start_session()
-    status = K.send_invoice(invoice=invoice)
-    print(status)
-    if action is not None:
-        action(K, status)
-    K.close_session()
-    K.session_terminate()
-    return status
-
-#############################################################################
-def test2():
-    # PRZYKLAD 2: wyślij niepoprawną fakture do KSEF
-    path = T.testdatadir("FA_3_Przykład_9.xml")
-    _send_invoice(path)
-
-#############################################################################
-def _prepare_invoice():
-    inpath = T.testdatadir("FA_3_Przykład_9_pattern.xml")
-    outpath = T.workdatadir("faktura.xml")
-    zmienne = {
-        KONWDOKUMENT.DATA_WYSTAWIENIA: _today(),
-        KONWDOKUMENT.NIP: T.NIP,
-        KONWDOKUMENT.NIP_NABYWCA: T.NIP_NABYWCA,
-        KONWDOKUMENT.NUMER_FAKTURY: gen_numer_faktry()
-    }
-    KONWDOKUMENT.konwertuj(sou=inpath, dest=outpath, zmienne=zmienne)
-    return outpath
-
-#############################################################################
-def test3():
-    _prepare_invoice()
-
-#############################################################################
-def test4():
-    # PRZYKŁAD 4: wyślij poprawną fakturę do KSEF
-    outpath = _prepare_invoice()
-    status = _send_invoice(path=outpath)
-    print(status)
-
-#############################################################################
-def test5():
-    # PRZYKŁAD 5: wyslij poprawną fakturę do KSEF i pobierz UPO
-    outpath = _prepare_invoice()
-
-    def wez_upo(K: KSEFSDK, status):
-        ok, _, numer_ksef = status
-        assert ok
-        print("Pobierz UPO dla wysłanej faktury")
-        upo = K.pobierz_upo()
-        print(upo)
-
-    status = _send_invoice(path=outpath, action=wez_upo)
-    print(status)
-
-#############################################################################
-def test6():
-    # PRZYKLAD 6: Pobierz istniejącą fakturę
-    K = KS()
-    faktura_ksef = "7497725064-20251207-0100A07C1B9B-7C"
-    print(f"Pobierz fakturę o numerze: {faktura_ksef}")
-    faktura = K.get_invoice(ksef_number=faktura_ksef)
-    print(faktura)
-    K.session_terminate()
-
-#############################################################################
-def test7():
-    K = KS_NABYWCA()
-    outpath = _prepare_invoice(patt=T.PRZYKLAD_ZAKUP_8)
-    status = _send_invoice_K(K, path=outpath)
-    print(status)
-    ok, errmess, numer_ksef = status
-
-#############################################################################
-def test8():
-    K = KS()
-    res = K.get_invoices_zakupowe_metadata(
-        date_from="2025-11-01", date_to="2025-12-31")
-    print(res)
-    K.session_terminate()
-
-#############################################################################
-def test9():
-    K = KS()
-    b = b'111111111'
-    K.send_batch_session_bytes(payload=[b])
-    K.session_terminate()
-
-#############################################################################
-def test10():
-    K = T.KS_CERT()
-    res = K.get_invoices_zakupowe_metadata(
-        date_from="2025-12-21", date_to="2025-12-31")
-    print(res)
-    K.session_terminate()
-
-#############################################################################
-def print_dict(d, prefix="")-> None:
-    if isinstance(d, dict):
-        for key, value in d.items():
-            print_dict(value, prefix + str(key) + ".")
-    elif isinstance(d, list):
-        for i, item in enumerate(d):
-            print_dict(item, prefix + f"[{i}].")
-    else:
-        print(f"{prefix[:-1]} = {d}")
-
-#############################################################################
-
-# def zapisz_response_do_pliku(response, filename_prefix="ksef_response")-> None:
-#     output_dir = Path("ksef_responses")
-#     output_dir.mkdir(exist_ok=True)
-
-#     filename = f"ksef_response_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.json"
-
-#     with open(output_dir / filename, "w", encoding="utf-8") as f:
-#         json.dump(response, f, ensure_ascii=False, indent=2)
-
-#############################################################################
+KIERUNKI = {"Subject1": "OUT", "Subject2": "IN"}
+DATA_STARTOWA = datetime.combine(datetime.today(), datetime.min.time()) - timedelta(days=3)
+# DATA_STARTOWA = datetime(2026, 12, 1)        # UTC
+MAKS_OKNO = timedelta(days=89)               # API ogranicza długość zakresu dat
+ROZMIAR_STRONY = 250
+ZAKLADKA = timedelta(days=1)                # powtórka na wypadek opóźnień
 
 
+# ---------------------------------------------------------------------------
+# Daty
+# ---------------------------------------------------------------------------
+def na_utc(wartosc: Optional[str]) -> Optional[datetime]:
+    """Tekst ISO 8601 -> datetime w UTC bez strefy (pod datetime2)."""
+    if not wartosc:
+        return None
+    dt = datetime.fromisoformat(wartosc.replace("Z", "+00:00"))
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
 
 
-def pobierz_i_zapisz_faktury(subjectType: str, date_from:str, date_to:str, pageSize:int)-> None:
+def na_iso(dt: datetime) -> str:
+    """datetime UTC bez strefy -> tekst ISO 8601 dla API."""
+    return dt.replace(tzinfo=timezone.utc).isoformat()
 
+
+def teraz_utc() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+# ---------------------------------------------------------------------------
+# Baza danych
+# ---------------------------------------------------------------------------
+def pobierz_punkty_wznowienia(cursor) -> Dict[str, datetime]:
+    cursor.execute("""
+        SELECT InOut, MAX(permanentStorageHwmDate)
+        FROM KSEF.KSeF_Response
+        GROUP BY InOut
+    """)
+    return {row[0]: row[1] for row in cursor.fetchall() if row[1] is not None}
+
+
+def zapisz_odpowiedz(cursor, inout: str, date_from: str, date_to: str,
+                     response: Dict[str, Any], page_size: int, offset: int,
+                     punkt: datetime) -> int:
+    json_str = json.dumps(response, ensure_ascii=False)
+    cursor.execute("""
+        INSERT INTO KSEF.KSeF_Response (
+            InOut, data_od_str, data_do_str, data_od, data_do, InsertDate,
+            has_more, is_truncated, ile_faktur, pageSize, offset,
+            response_json, response_hash,
+            permanentStorageHwmDate_str, permanentStorageHwmDate
+        )
+        OUTPUT INSERTED.ID
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        inout, date_from, date_to, na_utc(date_from), na_utc(date_to), datetime.now(),
+        bool(response.get("hasMore")), bool(response.get("isTruncated")),
+        len(response.get("invoices", [])), page_size, offset,
+        json_str, hashlib.sha256(json_str.encode("utf-8")).digest(),
+        response.get("permanentStorageHwmDate"), punkt,
+    ))
+    row = cursor.fetchone()
+    if row is None or row[0] is None:
+        raise RuntimeError("Nie udało się pobrać ID rekordu KSeF_Response")
+    return int(row[0])
+
+
+def faktura_istnieje(cursor, ksef_number: str, inout: str) -> bool:
+    cursor.execute("""
+        SELECT TOP 1 1
+        FROM KSEF.KSeF_Invoice_Metadata AS m
+        JOIN KSEF.KSeF_Response AS r ON r.ID = m.request_id
+        WHERE m.ksef_number = ? AND r.InOut = ?
+    """, (ksef_number, inout))
+    return cursor.fetchone() is not None
+
+
+def zapisz_faktury(cursor, row_id: int, inout: str, faktury: list) -> int:
+    sql = """
+        INSERT INTO KSEF.KSeF_Invoice_Metadata (
+            request_id, ksef_number, invoice_number, invoice_hash,
+            issue_date, invoicing_date, acquisition_date, permanent_storage_date,
+            seller_nip, seller_name, buyer_identifier_type, buyer_identifier_value,
+            buyer_name, net_amount, vat_amount, gross_amount,
+            currency, invoicing_mode, invoice_type, form_code_system,
+            form_code_schema_version, form_code_value, is_self_invoicing, has_attachment
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """
+
+    def kwota(x):
+        return None if x is None else Decimal(str(x))
+
+    dodane = 0
+    for inv in faktury:
+        if faktura_istnieje(cursor, inv["ksefNumber"], inout):
+            continue
+
+        sprzedawca = inv.get("seller") or {}
+        nabywca = inv.get("buyer") or {}
+        ident = nabywca.get("identifier") or {}
+        form = inv.get("formCode") or {}
+
+        cursor.execute(sql, (
+            row_id, 
+            inv["ksefNumber"], 
+            inv.get("invoiceNumber"), 
+            inv.get("invoiceHash"),
+            inv.get("issueDate"),
+            na_utc(inv.get("invoicingDate")),
+            na_utc(inv.get("acquisitionDate")),
+            na_utc(inv.get("permanentStorageDate")),
+            sprzedawca.get("nip"), 
+            sprzedawca.get("name") or "BRAK",
+            ident.get("type"), 
+            ident.get("value"), 
+            nabywca.get("name") or "BRAK",
+            kwota(inv.get("netAmount")), 
+            kwota(inv.get("vatAmount")),
+            kwota(inv.get("grossAmount")), 
+            inv.get("currency"),
+            inv.get("invoicingMode"), 
+            inv.get("invoiceType"),
+            form.get("systemCode"), 
+            form.get("schemaVersion"), 
+            form.get("value"),
+            int(bool(inv.get("isSelfInvoicing"))),
+            int(bool(inv.get("hasAttachment"))),
+        ))
+        dodane += 1
+    return dodane
+
+
+# ---------------------------------------------------------------------------
+# Pobieranie
+# ---------------------------------------------------------------------------
+def pobierz_okno(ksef, conn, cursor, subject: str, od: datetime, do: datetime,
+                 page_size: int) -> datetime:
+    """Pobiera jedno okno dat. Zwraca datę, do której dane są kompletne."""
+    inout = KIERUNKI[subject]
+    date_from, date_to = na_iso(od), na_iso(do)
     offset = 0
+    poprzednia = od
 
     while True:
-        
-        response                            = K.search_incoming_invoices(subjectType, date_from, date_to, pageSize, offset)
-        row_id, permanentStorageHwmDate_sql     = zapisz_json_do_bazy(subjectType, date_from, date_to, response, pageSize, offset)
+        response = ksef.search_incoming_invoices(
+            subject, date_from, date_to, page_size, offset)
 
-        if row_id != -1:
-            zapisz_pola_do_bazy(row_id,permanentStorageHwmDate_sql)
+        hwm = na_utc(response.get("permanentStorageHwmDate"))
+        if hwm is None:
+            raise RuntimeError("Brak permanentStorageHwmDate w odpowiedzi KSeF")
+        granica = min(hwm, do)   # HWM może wykraczać poza koniec okna
 
-        if response.get("isTruncated") is True:
-            # przerwij i zawęż kryteria zapytania
-            raise RuntimeError("Wynik został ucięty – należy zawęzić kryteria")
+        faktury = response.get("invoices", [])
+        daty = [na_utc(f["permanentStorageDate"]) for f in faktury]
+        if daty != sorted(daty) or (daty and daty[0] < poprzednia):
+            raise RuntimeError("Wyniki nie są posortowane rosnąco po PermanentStorage")
 
-        if response.get("hasMore") is False:
-            break
+        uciete = bool(response.get("isTruncated"))
+        dalej = uciete or bool(response.get("hasMore"))
+        if dalej and not daty:
+            raise RuntimeError("API zapowiada dalsze dane, ale strona jest pusta")
 
-        offset += 1
+        punkt = min(daty[-1], granica) if dalej else granica
+        do_zapisu = [f for f, d in zip(faktury, daty) if d <= granica]
+
+        try:
+            row_id = zapisz_odpowiedz(cursor, inout, date_from, date_to,
+                                      response, page_size, offset, punkt)
+            dodane = zapisz_faktury(cursor, row_id, inout, do_zapisu)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+        log.info("%s strona %s: %s faktur, %s nowych", inout, offset, len(faktury), dodane)
+
+        if not dalej:
+            return punkt
+
+        if uciete:
+            nowe_od = na_iso(daty[-1])
+            if nowe_od == date_from:
+                raise RuntimeError("Nie można zawęzić zakresu: zbyt wiele faktur z tą samą datą")
+            date_from, offset = nowe_od, 0
+        else:
+            offset += 1
+        poprzednia = daty[-1] if uciete else poprzednia
 
 
-    # print(response)
-    # for inv in response['invoices']:
-    #     # print(f"KsefNumber:{inv['ksefNumber']}, Numer faktury: {inv['invoiceNumber']}, Data wystawienia: {inv['issueDate']}")
-    #     print("----------------------------------------------------------------")
-    #     print_dict(inv)
-    #     print("----------------------------------------------------------------")
-
-    # return response
-
-#############################################################################
-
-def zapisz_json_do_bazy(Subject_type: str, date_from: str, date_to: str, response_json: Dict[str, Any], page_size, offset) -> Tuple[int, Optional[datetime]]:
-
-    """
-    Zapisuje pojedynczy JSON do bazy SQL Server
-    """
-    json_str = json.dumps(response_json, ensure_ascii=False)
-    hash_bytes = hashlib.sha256(json_str.encode("utf-8")).digest()
-    has_more = response_json.get("hasMore", False)
-    is_truncated = response_json.get("isTruncated", False)
+def okna(od: datetime, koniec: datetime):
+    """Kolejne okna czasowe (UTC), wspólne dla faktur i identyfikatorów."""
+    while od < koniec:
+        do = min(od + MAKS_OKNO, koniec)
+        yield od, do
+        od = do
 
 
-    ile_faktur= len(response_json.get("invoices", []))
-    pageSize= page_size
-    offset= offset
+# ---------------------------------------------------------------------------
+# Start
+# ---------------------------------------------------------------------------
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--od", help="pobierz ponownie od daty RRRR-MM-DD (UTC)")
+    args = parser.parse_args()
 
-    permanentStorageHwmDate_str = response_json.get("permanentStorageHwmDate", None)
-
-    permanentStorageHwmDate = datetime.fromisoformat(permanentStorageHwmDate_str)
-    permanentStorageHwmDate_sql = permanentStorageHwmDate.astimezone(timezone.utc).replace(tzinfo=None)
-
-    dt_from = datetime.fromisoformat(date_from)
-    dt_from_sql = dt_from.astimezone(timezone.utc).replace(tzinfo=None)
-    dt_to = datetime.fromisoformat(date_to)
-    dt_to_sql = dt_to.astimezone(timezone.utc).replace(tzinfo=None)
-
-    mapping = {
-                "Subject1": "OUT",
-                "Subject2": "IN"
-               }
-    InOut = mapping.get(Subject_type, 0)
-
+    conn = pyodbc.connect(CONN_STR, timeout=30)   # limit czasu logowania
+    conn.timeout = 600                            # limit czasu zapytań
+    conn_idz = None
+    ksef = None
     try:
-        cursor.execute("""
-            INSERT INTO KSEF.KSeF_Response (
-                InOut,  data_od_str,    data_do_str,    data_od,    data_do ,       InsertDate,            has_more,                is_truncated,    
-                ile_faktur,                pageSize,             offset,                 response_json,                response_hash,   permanentStorageHwmDate_str, permanentStorageHwmDate
-                )           
-                    OUTPUT INSERTED.ID 
-                    VALUES (?, ? , ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, (
-            InOut,        date_from,       date_to,      dt_from_sql,        dt_to_sql ,   datetime.now(),     has_more,            is_truncated,  
-            ile_faktur,   pageSize,           offset,            json_str,            hash_bytes,  permanentStorageHwmDate_str, permanentStorageHwmDate_sql
-            )
-        )
+        cursor = conn.cursor()
+        conn_idz = IDZty.polacz_mssql()
+        istniejace = IDZty.pobierz_istniejace(conn_idz)
+        ksef = KSEFSDK.initsdk(KSEFSDK.PRODKSEF, nip=os.getenv("NIP"), token=os.getenv("TOKEN_PROD"))
 
-        row_id = cursor.fetchone()[0]
-        conn.commit()
-        # conn.commit()
-        # cursor.execute("SELECT SCOPE_IDENTITY()")
-        # row = cursor.fetchone()
-        # row_id = row[0] if row and row[0] is not None else None
+        if args.od:
+            start = na_utc(args.od)
+        else:
+            punkty = pobierz_punkty_wznowienia(cursor)
+            start = min(punkty.get(i, DATA_STARTOWA) for i in KIERUNKI.values())
+            start -= ZAKLADKA
 
-        if row_id is None:
-            print("row_id raw:", row_id, type(row_id))  
-            raise RuntimeError("Nie udało się pobrać ID rekordu KSeF_Response")
-            
+        for od, do in okna(start, teraz_utc()):
+            log.info("Okno %s - %s (UTC)", od, do)
 
-        return int(row_id),permanentStorageHwmDate_sql
-    
-    except Exception as e:
-        print(f"Error saving to database: {e}")
-        conn.rollback()
-        return -1, None
-    
-#############################################################################
+            # Najpierw identyfikatory: jeśli się nie uda, punkt wznowienia
+            # faktur nie przejdzie dalej i okno zostanie powtórzone.
+            IDZty.pobierz_ident_zbiorcze(ksef, conn_idz, istniejace, od, do)
 
-def zapisz_pola_do_bazy(row_id: int,permanentStorageHwmDate_sql: datetime) -> int:
-
-    def to_sqlserver_datetime(dt_str: str) -> str:
-        """        Konwertuje:        2026-01-13T12:13:17.866827+00:00        -> 2026-01-13 12:13:17.866827        """
-        if not dt_str:
-            return None
-       
-        dt = datetime.fromisoformat(dt_str)
-       
-        result = dt.strftime("%Y-%m-%d %H:%M:%S.%f")
-        return result     
-    
-    def date_str_to_datetime(dt_str: str) -> datetime:
-
-        if not dt_str:
-            return None
-       
-        dt = datetime.fromisoformat(dt_str)
-        dt_dt=dt.astimezone(timezone.utc).replace(tzinfo=None)
-        return dt_dt
-
-
-    try:
-        # 1. Pobranie response_json
-        cursor.execute(""" SELECT response_json    FROM KSEF.KSeF_Response  WHERE id = ?""",row_id)
-        row = cursor.fetchone()
-        if not row:
-            raise ValueError(f"Brak rekordu KSeF_Response o id={row_id}")
-
-        response_json = json.loads(row.response_json)
-
-
-
-        # 2. Lista faktur (zmień klucz jeśli inny)
-        invoices = response_json.get("invoices", [])
-
-        if not invoices:
-            return 0
-
-        insert_sql = """
-            INSERT INTO KSEF.KSeF_Invoice_Metadata (
-                request_id,                ksef_number,                invoice_number,                invoice_hash,
-                issue_date,                invoicing_date,             acquisition_date,              permanent_storage_date,
-                seller_nip,                seller_name,                buyer_identifier_type,         buyer_identifier_value,
-                buyer_name,                net_amount,                 vat_amount,                    gross_amount,
-                currency,                  invoicing_mode,             invoice_type,                  form_code_system,
-                form_code_schema_version,  form_code_value,            is_self_invoicing,             has_attachment
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """
-
-        inserted = 0
-
-        for inv in invoices:
-
-            if date_str_to_datetime(inv["permanentStorageDate"])   >   permanentStorageHwmDate_sql:
-                # Pomijaj faktury z datą większą niż permanentStorageHwmDate
-                continue
-
-            cursor.execute(insert_sql, (
-                row_id,
-                inv["ksefNumber"],
-                inv["invoiceNumber"],
-                inv["invoiceHash"],
-
-                # daty
-                inv["issueDate"],                       # DATE jako 'YYYY-MM-DD'
-                to_sqlserver_datetime(inv["invoicingDate"]),
-                to_sqlserver_datetime(inv["acquisitionDate"]),
-                to_sqlserver_datetime(inv["permanentStorageDate"]),
-
-                # sprzedawca
-                inv["seller"]["nip"],
-                inv.get("seller", {}).get("name", "BRAK"),
-
-                # nabywca
-                inv["buyer"]["identifier"]["type"],
-                inv["buyer"]["identifier"]["value"],
-                inv.get("buyer", {}).get("name", "BRAK"),
-
-                # kwoty
-                float(inv["netAmount"]),
-                float(inv["vatAmount"]),
-                float(inv["grossAmount"]),
-                inv["currency"],
-
-                # typy
-                inv["invoicingMode"],
-                inv["invoiceType"],
-
-                # formCode
-                inv["formCode"]["systemCode"],
-                inv["formCode"]["schemaVersion"],
-                inv["formCode"]["value"],
-
-                # flagi
-                int(inv["isSelfInvoicing"]),   # BIT
-                int(inv["hasAttachment"])      # BIT
-            ))
-            inserted += 1
-
-        conn.commit()
-        return inserted
-    
-    except Exception as e:
-        print(f"Error saving invoice to database: {e}")
-        conn.rollback()   
-        return -1     
-
-
-#############################################################################
-
-def pobierz_brakujace_dni() -> list[tuple[str, str]]:
-    """
-    Wyczytuje czas ostatniego sprawdzenia i w wyniku zwraca zakres od tego momentu do teraz do sprawdzenia
-    """
-    cursor.execute("""
-                    with maks as
-                    (
-                    select max(a.[permanentStorageHwmDate]) as maks_data, a.[InOut] 
-                    FROM [Ross].[KSEF].[KSeF_Response] as a     
-                    group by a.[InOut]
-                    ),
-                    crooss as
-                    (
-                    select 'Subject1'  as [Subject],'OUT' as INOUT 
-                    union 
-                    select 'Subject2','IN' as INOUT
-                    )
-                   
-                    SELECT
-                    isnull(maks.maks_data,'2025-12-01 00:00:00.0000000') as od,
-                    --isnull(DATEADD(nanosecond, 1000, maks.maks_data),'2025-12-01 00:00:00.0000000') as od,
-                    cast(getdate() as datetime2(7)) as do ,
-                    crooss.[Subject],crooss.INOUT 
-                    from crooss
-                    left join maks on crooss.INOUT=maks.InOut
-                    """)
-    
-    return [(row.od, row.do, row.Subject) for row in cursor.fetchall()]
-
-#############################################################################
-
-def przetworz_dzien(subject_type: str, day_from: str, day_to:str, pageSize:int)-> None:
-
-    dt_from     = datetime.fromisoformat(day_from)
-    dt_to       = datetime.fromisoformat(day_to)
-
-    # dt_from     = datetime.fromisoformat('2025-09-01 00:00:00.0000000')
-    # dt_to       = datetime.fromisoformat('2025-12-01 00:00:00.0000000')
-
-    dt_from_local = dt_from.replace(tzinfo=ZoneInfo("UTC"))
-    dt_to_local = dt_to.replace(tzinfo=ZoneInfo("Europe/Warsaw"))
-
-    date_from_UTC   = dt_from_local.isoformat()
-    date_to_UTC     = dt_to_local.astimezone(timezone.utc).isoformat()
-
-    print(f"Pobieranie faktur dla {subject_type} od {date_from_UTC} do {date_to_UTC}")
-
-
-    pobierz_i_zapisz_faktury(subject_type, str(date_from_UTC), str(date_to_UTC), pageSize)
-
-#############################################################################
-
-def uzupelnij_brakujace_dni(pageSize:int=250)-> None:
-
-    missing_days = pobierz_brakujace_dni()
-
-    if not missing_days:
-        print("Brak luk – baza kompletna")
-        return
-
-    for day_from, day_to, subject in missing_days:
-        przetworz_dzien(subject, str(day_from), str(day_to), pageSize=pageSize)
-
-#############################################################################
-
+            punkty_okna = [
+                pobierz_okno(ksef, conn, cursor, subject, od, do, ROZMIAR_STRONY)
+                for subject in KIERUNKI
+            ]
+            if min(punkty_okna) < do:   # doszliśmy do HWM
+                break
+    finally:
+        try:
+            if ksef is not None:
+                ksef.session_terminate()
+        finally:
+            if conn_idz is not None:
+                conn_idz.close()
+            conn.close()
 
 
 if __name__ == "__main__":
-
-    K = KS()
-    # K.start_session()
-    uzupelnij_brakujace_dni()
-    # K.close_session()
-    K.session_terminate()
-
-    cursor.close()
-    conn.close()
-
-
+    main()
